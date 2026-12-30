@@ -267,11 +267,12 @@ def parallel_wall_attn_bwd_kernel_dq(
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    NV: tl.constexpr,
     USE_WINDOW: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_t, i_bh = tl.program_id(1), tl.program_id(2)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
@@ -290,7 +291,6 @@ def parallel_wall_attn_bwd_kernel_dq(
     p_R = tl.make_block_ptr(g_cumsum + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (1, BK), (1, 0))
     p_dq = tl.make_block_ptr(dq + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (BT, BK), (1, 0))
     p_dg = tl.make_block_ptr(dg_cumsum + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (BT, BK), (1, 0))
-    p_do = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
     p_lse = tl.make_block_ptr(lse + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
     p_delta = tl.make_block_ptr(delta + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
 
@@ -300,7 +300,9 @@ def parallel_wall_attn_bwd_kernel_dq(
     # Off-diagonal q_til (bf16 tensor cores, exp2 <= 1).
     b_q_til = (b_q.to(tl.float32) * exp2(b_pq - b_R)).to(b_q.dtype)
 
-    b_do = tl.load(p_do, boundary_check=(0, 1))
+    if NV == 1:
+        p_do = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_t * BT, 0), (BT, BV), (1, 0))
+        b_do = tl.load(p_do, boundary_check=(0, 1))
     b_lse = tl.load(p_lse, boundary_check=(0,))
     b_delta = tl.load(p_delta, boundary_check=(0,))
 
@@ -317,14 +319,12 @@ def parallel_wall_attn_bwd_kernel_dq(
 
     for i_s in range(i_start, i_t * BT, BS):
         p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H*K), (0, i_s), (BK, BS), (0, 1))
-        p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_s), (BV, BS), (0, 1))
         p_pk = tl.make_block_ptr(g_cumsum + (bos * HQ + i_hq) * K, (K, T), (1, HQ*K), (0, i_s), (BK, BS), (0, 1))
 
         o_k = i_s + tl.arange(0, BS)
         m_k = o_k < T
         b_k = tl.load(p_k, boundary_check=(0, 1))
         b_pk = tl.load(p_pk, boundary_check=(0, 1)).to(tl.float32)
-        b_v = tl.load(p_v, boundary_check=(0, 1))
         b_k_til = (b_k.to(tl.float32) * exp2(b_R_t - b_pk)).to(b_k.dtype)
         b_s = tl.dot(b_q_til, b_k_til) * scale * RCP_LN2
 
@@ -334,7 +334,15 @@ def parallel_wall_attn_bwd_kernel_dq(
         if USE_WINDOW:
             b_s = tl.where((o_q[:, None] - o_k[None, :] < W) & m_k[None, :], b_s, float('-inf'))
         b_p = exp2(b_s - b_lse[:, None])
-        b_dp = tl.dot(b_do, b_v)
+        if NV == 1:
+            p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (0, i_s), (BV, BS), (0, 1))
+            b_dp = tl.dot(b_do, tl.load(p_v, boundary_check=(0, 1)))
+        else:
+            b_dp = tl.zeros([BT, BS], dtype=tl.float32)
+            for j_v in range(NV):
+                p_do_v = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_t * BT, j_v * BV), (BT, BV), (1, 0))
+                p_v_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (j_v * BV, i_s), (BV, BS), (0, 1))
+                b_dp += tl.dot(tl.load(p_do_v, boundary_check=(0, 1), padding_option="zero"), tl.load(p_v_v, boundary_check=(0, 1), padding_option="zero"))
         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
         b_dq_til += tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k_til))
         if USE_SCALAR_G:
@@ -346,7 +354,6 @@ def parallel_wall_attn_bwd_kernel_dq(
 
     for i_s in range(i_t * BT, min((i_t + 1) * BT, T), BS):
         p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H*K), (0, i_s), (BK, BS), (0, 1))
-        p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_s), (BV, BS), (0, 1))
         p_pk = tl.make_block_ptr(g_cumsum + (bos * HQ + i_hq) * K, (K, T), (1, HQ*K), (0, i_s), (BK, BS), (0, 1))
 
         p_R_local = tl.make_block_ptr(g_cumsum + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_s, 0), (1, BK), (1, 0))
@@ -358,7 +365,6 @@ def parallel_wall_attn_bwd_kernel_dq(
         m_k = o_k < T
         b_k = tl.load(p_k, boundary_check=(0, 1))
         b_pk = tl.load(p_pk, boundary_check=(0, 1)).to(tl.float32)
-        b_v = tl.load(p_v, boundary_check=(0, 1))
 
         # Local-ref k_til: exp2 arg bounded by BS positions ≤ 110 (fp32-safe with BK dot).
         b_exp_k = b_R_local_t - b_pk
@@ -381,7 +387,15 @@ def parallel_wall_attn_bwd_kernel_dq(
         else:
             b_p = tl.where((o_q[:, None] >= o_k[None, :]) & m_k[None, :], exp2(b_s - b_lse[:, None]), 0)
 
-        b_dp = tl.dot(b_do, b_v)
+        if NV == 1:
+            p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (0, i_s), (BV, BS), (0, 1))
+            b_dp = tl.dot(b_do, tl.load(p_v, boundary_check=(0, 1)))
+        else:
+            b_dp = tl.zeros([BT, BS], dtype=tl.float32)
+            for j_v in range(NV):
+                p_do_v = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_t * BT, j_v * BV), (BT, BV), (1, 0))
+                p_v_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (j_v * BV, i_s), (BV, BS), (0, 1))
+                b_dp += tl.dot(tl.load(p_do_v, boundary_check=(0, 1), padding_option="zero"), tl.load(p_v_v, boundary_check=(0, 1), padding_option="zero"))
         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
         # dq_sub in local frame; convert to output space: dq += dq_sub * scale * exp2(Pq - R_local).
         # For Q < sub-block start: causal mask makes ds=0, but mask explicitly to kill fp noise.
@@ -441,6 +455,7 @@ def parallel_wall_attn_bwd_kernel_dkv(
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    NV: tl.constexpr,
     USE_WINDOW: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
@@ -526,15 +541,20 @@ def parallel_wall_attn_bwd_kernel_dkv(
         else:
             b_p = tl.where((o_k[:, None] <= o_q[None, :]) & m_q[None, :], exp2(b_s - b_lse[None, :]), 0)
         b_dv += tl.dot(b_p.to(b_do.dtype), b_do)
-        b_dp = tl.dot(b_v, tl.trans(b_do))
-        b_ds = b_p * (b_dp - b_delta[None, :])
-        if DIAG_BF16:
-            b_dk_til = tl.dot(b_ds.to(b_q.dtype), b_q_til)
-        else:
-            b_dk_til = tl.dot(b_ds.to(tl.float32), b_q_til)
-        b_dk += (b_dk_til * scale) * b_exp_k_val
-        if USE_SCALAR_G:
-            b_dc -= tl.sum(b_ds, 1)
+        if i_v == 0:
+            b_dp = tl.dot(b_v, tl.trans(b_do))
+            for j_v in range(1, NV):
+                p_v_j = tl.make_block_ptr(v + (bos * H + i_h) * V, (T, V), (H*V, 1), (i_t * BT, j_v * BV), (BT, BV), (1, 0))
+                p_do_j = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_s, j_v * BV), (BS, BV), (1, 0))
+                b_dp += tl.dot(tl.load(p_v_j, boundary_check=(0, 1), padding_option="zero"), tl.trans(tl.load(p_do_j, boundary_check=(0, 1), padding_option="zero")))
+            b_ds = b_p * (b_dp - b_delta[None, :])
+            if DIAG_BF16:
+                b_dk_til = tl.dot(b_ds.to(b_q.dtype), b_q_til)
+            else:
+                b_dk_til = tl.dot(b_ds.to(tl.float32), b_q_til)
+            b_dk += (b_dk_til * scale) * b_exp_k_val
+            if USE_SCALAR_G:
+                b_dc -= tl.sum(b_ds, 1)
 
     i_end = min(tl.cdiv(T, BS) * BS, (i_t + 1) * BT + W - 1) if USE_WINDOW else tl.cdiv(T, BS) * BS
 
@@ -569,21 +589,27 @@ def parallel_wall_attn_bwd_kernel_dkv(
         else:
             b_p = tl.where(m_q[None, :], exp2(b_s - b_lse[None, :]), 0)
         b_dv += tl.dot(b_p.to(b_do.dtype), b_do)
-        b_dp = tl.dot(b_v, tl.trans(b_do))
-        b_ds = b_p * (b_dp - b_delta[None, :])
-        b_dk_til = tl.dot(b_ds.to(b_q.dtype), b_q_til)
-        b_dk += (b_dk_til * scale) * b_exp_k_off_val
-        if USE_SCALAR_G:
-            b_dc -= tl.sum(b_ds, 1)
+        if i_v == 0:
+            b_dp = tl.dot(b_v, tl.trans(b_do))
+            for j_v in range(1, NV):
+                p_v_j = tl.make_block_ptr(v + (bos * H + i_h) * V, (T, V), (H*V, 1), (i_t * BT, j_v * BV), (BT, BV), (1, 0))
+                p_do_j = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_s, j_v * BV), (BS, BV), (1, 0))
+                b_dp += tl.dot(tl.load(p_v_j, boundary_check=(0, 1), padding_option="zero"), tl.trans(tl.load(p_do_j, boundary_check=(0, 1), padding_option="zero")))
+            b_ds = b_p * (b_dp - b_delta[None, :])
+            b_dk_til = tl.dot(b_ds.to(b_q.dtype), b_q_til)
+            b_dk += (b_dk_til * scale) * b_exp_k_off_val
+            if USE_SCALAR_G:
+                b_dc -= tl.sum(b_ds, 1)
 
-    # Structural: b_dg derived from b_dk (saves [BT,BK] fp32 accumulator).
-    b_dg = -LN2 * b_k.to(tl.float32) * b_dk
-    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), boundary_check=(0, 1))
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), boundary_check=(0, 1))
-    if USE_SCALAR_G:
-        p_dc = tl.make_block_ptr(dg_scalar_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
-        tl.store(p_dc, b_dc.to(p_dc.dtype.element_ty), boundary_check=(0,))
+    if i_v == 0:
+        # Structural: b_dg derived from b_dk (saves [BT,BK] fp32 accumulator).
+        b_dg = -LN2 * b_k.to(tl.float32) * b_dk
+        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), boundary_check=(0, 1))
+        if USE_SCALAR_G:
+            p_dc = tl.make_block_ptr(dg_scalar_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
+            tl.store(p_dc, b_dc.to(p_dc.dtype.element_ty), boundary_check=(0,))
 
 
 @dispatch('attn')
@@ -716,10 +742,10 @@ def parallel_wall_attn_bwd(
     B, T, H, K, V = *k.shape, v.shape[-1]
     HQ = q.shape[2]
     G = HQ // H
-    if check_shared_mem('hopper'):
+    if check_shared_mem('hopper', q.device.index):
         BK = max(triton.next_power_of_2(K), 16)
         BV = max(triton.next_power_of_2(V), 16)
-    elif check_shared_mem('ampere'):
+    elif check_shared_mem('ampere', q.device.index):
         BK = max(triton.next_power_of_2(K), 16)
         BV = max(triton.next_power_of_2(V), 16)
     else:
@@ -733,20 +759,22 @@ def parallel_wall_attn_bwd(
     is_varlen = cu_seqlens is not None
     extra = {}
     if is_varlen:
-        BT = 128
-        if check_shared_mem('hopper'):
-            BS, num_warps = min(64, max(16, triton.next_power_of_2(T))), 8
-        elif check_shared_mem('ampere'):
-            BS, num_warps = min(32, max(16, triton.next_power_of_2(T))), 4
+        if check_shared_mem('hopper', q.device.index):
+            BT, BS, num_warps, num_stages = 128, min(64, max(16, triton.next_power_of_2(T))), 8, 2
+        elif check_shared_mem('ampere', q.device.index):
+            BT, BS, num_warps, num_stages = 128, min(32, max(16, triton.next_power_of_2(T))), 4, 2
         else:
-            BS, num_warps = min(32, max(16, triton.next_power_of_2(T))), 2
+            BT = 128 if chunk_indices is not None else 64
+            BS, num_warps, num_stages = min(32, max(16, triton.next_power_of_2(T))), 2, 1
         if chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
         NT = len(chunk_indices)
-        grid = (NV, NT, B * HQ)
-        extra = dict(BT=BT, BS=BS, num_warps=num_warps, num_stages=2)
+        grid_dq = (1, NT, B * HQ)
+        grid_dkv = (NV, NT, B * HQ)
+        extra = dict(BT=BT, BS=BS, num_warps=num_warps, num_stages=num_stages)
     else:
-        grid = lambda meta: (NV, triton.cdiv(T, meta['BT']), B * HQ)
+        grid_dq = lambda meta: (1, triton.cdiv(T, meta['BT']), B * HQ)
+        grid_dkv = lambda meta: (NV, triton.cdiv(T, meta['BT']), B * HQ)
 
     delta = parallel_attn_bwd_preprocess(o, do)
 
@@ -766,7 +794,7 @@ def parallel_wall_attn_bwd(
         dg_scalar_cumsum = None
         dg_scalar_cumsum_k = None
 
-    dq_kernel[grid](
+    dq_kernel[grid_dq](
         q=q,
         k=k,
         v=v,
@@ -791,9 +819,10 @@ def parallel_wall_attn_bwd(
         V=V,
         BK=BK,
         BV=BV,
+        NV=NV,
         **extra,
     )
-    dkv_kernel[grid](
+    dkv_kernel[grid_dkv](
         q=q,
         k=k,
         v=v,
@@ -819,6 +848,7 @@ def parallel_wall_attn_bwd(
         V=V,
         BK=BK,
         BV=BV,
+        NV=NV,
         DIAG_BF16=_DKV_DIAG_BF16,
         **extra,
     )
